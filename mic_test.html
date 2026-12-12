@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Mic test">
+<title>Mic test</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: calc(20px + env(safe-area-inset-top)) 16px 40px; background: #14161C; color: #F2EEE4; font: 15px/1.45 -apple-system, system-ui, sans-serif; }
+  h1 { font-size: 28px; font-weight: 500; margin: 0 0 4px; }
+  p, li { color: #8B8A82; }
+  button { font: inherit; border-radius: 14px; border: 1px solid #343944; background: none; color: #F2EEE4; padding: 10px 16px; min-height: 44px; }
+  #rec { display: block; width: 100%; background: #D9A653; border: none; color: #14161C; font-weight: 600; min-height: 64px; margin: 16px 0 8px; }
+  label { display: flex; gap: 10px; align-items: center; min-height: 44px; }
+  .take { border-top: 1px solid #262A35; padding: 12px 0; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+  .take button { border-color: #7FA695; color: #C9D8D2; }
+  small { color: #8B8A82; display: block; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #1B1E27; border-radius: 10px; padding: 12px; font-size: 12px; user-select: all; }
+</style>
+</head>
+<body>
+<h1>Mic test</h1>
+<p id="mode"></p>
+<ol>
+  <li>Add this page to your home screen and open it from there.</li>
+  <li>Record 30 seconds of flute, loud and soft. Listen back.</li>
+  <li>Untick the box below, record the same again, and compare.</li>
+  <li>Record 5 minutes without touching the phone.</li>
+  <li>Record once more and lock the phone partway through.</li>
+  <li>Close the app fully, reopen it, and play an old take.</li>
+</ol>
+<label><input type="checkbox" id="raw" checked> Turn off voice processing (recommended for instruments)</label>
+<button id="rec">Record</button>
+<p id="status" role="status"></p>
+<div id="takes"></div>
+<h2 style="font-size:17px;font-weight:500">Report</h2>
+<p>After testing, copy this and paste it into the chat, with what you heard and how often the phone asked for the microphone.</p>
+<button id="copy">Copy report</button>
+<pre id="report"></pre>
+<script>
+const $ = (id) => document.getElementById(id);
+const standalone = window.navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+$("mode").textContent = standalone ? "Opened from the home screen." : "Opened in the browser. Add it to your home screen before testing.";
+let db, recorder, stream, chunks = [], startedAt, timer, wakeLock, endReason, micRequests = 0, awake = "not tried", persisted = "unknown", busy = false;
+// The log is kept between visits, so the report survives closing the app
+let log = [];
+try { log = JSON.parse(localStorage.getItem("mic-test-log")) || []; } catch (e) {}
+function note(t) {
+  log.push(new Date().toLocaleTimeString() + " " + t);
+  log = log.slice(-60);
+  try { localStorage.setItem("mic-test-log", JSON.stringify(log)); } catch (e) {}
+  render();
+}
+
+function openDb() {
+  return new Promise((ok, no) => {
+    const r = indexedDB.open("mic-test", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("takes", { keyPath: "id" });
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+}
+function tx(mode, run) {
+  return new Promise((ok, no) => {
+    const t = db.transaction("takes", mode), req = run(t.objectStore("takes"));
+    t.oncomplete = () => ok(req.result);
+    t.onabort = t.onerror = () => no(t.error);
+  });
+}
+
+function session(type) { try { if (navigator.audioSession) navigator.audioSession.type = type; } catch (e) {} }
+
+async function start() {
+  const raw = $("raw").checked;
+  stopPlayback();
+  if (!navigator.mediaDevices || !window.MediaRecorder) { $("status").textContent = "This browser cannot record. It needs an https address."; note("recording unavailable"); return; }
+  try {
+    session("play-and-record");
+    micRequests++;
+    stream = await navigator.mediaDevices.getUserMedia({ audio: raw ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true });
+  } catch (e) {
+    session("playback");
+    $("status").textContent = "Microphone not available: " + e.name;
+    note("microphone failed: " + e.name);
+    return;
+  }
+  const track = stream.getAudioTracks()[0], s = track.getSettings();
+  note(`recording, voice processing ${raw ? "off" : "on"} requested; phone reports echo=${s.echoCancellation} noise=${s.noiseSuppression} autogain=${s.autoGainControl} rate=${s.sampleRate}`);
+  chunks = []; endReason = "stopped by you";
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => save(raw);
+  recorder.onerror = (e) => { endReason = "recorder error"; finish(); };
+  track.onended = () => { endReason = "microphone taken away"; finish(); };
+  recorder.start(1000);
+  startedAt = Date.now();
+  $("rec").textContent = "Stop";
+  timer = setInterval(() => { $("status").textContent = "Recording " + clock((Date.now() - startedAt) / 1000); }, 250);
+  try { wakeLock = await navigator.wakeLock.request("screen"); awake = "yes"; } catch (e) { awake = "no"; }
+  render();
+}
+
+function finish() {
+  if (!recorder || recorder.state === "inactive") return;
+  busy = true;
+  recorder.stop();
+}
+
+async function save(raw) {
+  clearInterval(timer);
+  const seconds = (Date.now() - startedAt) / 1000, type = recorder.mimeType;
+  stream.getTracks().forEach((t) => t.stop()); // release the microphone before any playback
+  session("playback");
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  $("rec").textContent = "Record";
+  try {
+    const data = await new Blob(chunks, { type }).arrayBuffer();
+    const take = { id: Date.now(), seconds, type, raw, endReason, data };
+    await tx("readwrite", (s) => s.put(take));
+    $("status").textContent = "Saved " + clock(seconds);
+    note(`saved ${clock(seconds)}, ${(data.byteLength / 1048576).toFixed(2)} MB, ${type}, ${endReason}`);
+  } catch (e) {
+    $("status").textContent = "Could not save this take.";
+    note("save failed: " + (e && e.name));
+  }
+  busy = false;
+  list();
+}
+
+const clock = (s) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+let audio, url;
+function stopPlayback() {
+  if (audio) { audio.pause(); URL.revokeObjectURL(url); audio = null; }
+  document.querySelectorAll(".take button").forEach((b) => (b.textContent = "Play"));
+}
+function play(take, button) {
+  const wasThis = button.textContent === "Stop";
+  stopPlayback();
+  if (wasThis) return;
+  url = URL.createObjectURL(new Blob([take.data], { type: take.type }));
+  audio = new Audio(url);
+  audio.onended = stopPlayback;
+  audio.play().then(() => { button.textContent = "Stop"; note("played take " + clock(take.seconds)); })
+    .catch((e) => note("playback failed: " + e.name));
+}
+
+let takeCount = 0;
+async function list() {
+  const takes = (await tx("readonly", (s) => s.getAll())).reverse();
+  takeCount = takes.length;
+  $("takes").textContent = "";
+  for (const take of takes) {
+    const row = document.createElement("div"); row.className = "take";
+    const info = document.createElement("div");
+    info.textContent = clock(take.seconds) + (take.raw ? " · processing off" : " · processing on");
+    const sub = document.createElement("small"); sub.textContent = new Date(take.id).toLocaleString() + " · " + take.endReason; info.append(sub);
+    const b = document.createElement("button"); b.textContent = "Play"; b.onclick = () => play(take, b);
+    row.append(info, b); $("takes").append(row);
+  }
+  render();
+}
+
+function render() {
+  $("report").textContent = [
+    navigator.userAgent,
+    `home screen: ${standalone} · https: ${isSecureContext} · saved takes: ${takeCount}`,
+    `mic requests this visit: ${micRequests} · screen kept awake: ${awake} · storage marked persistent: ${persisted}`,
+    ...log,
+  ].join("\n");
+}
+
+$("rec").onclick = async () => {
+  if (busy) return;
+  if (recorder && recorder.state === "recording") return finish();
+  busy = true;
+  try { await start(); } finally { busy = false; }
+};
+$("copy").onclick = () => navigator.clipboard.writeText($("report").textContent)
+  .then(() => ($("copy").textContent = "Copied"), () => ($("copy").textContent = "Select the text below"));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && recorder && recorder.state === "recording") { endReason = "screen locked or app switched"; finish(); }
+});
+
+(async () => {
+  try { persisted = String(await navigator.storage.persist()); } catch (e) {}
+  try { db = await openDb(); await list(); note(`opened (${standalone ? "home screen" : "browser"}), ${takeCount} saved takes`); }
+  catch (e) { $("status").textContent = "Storage is not available here."; note("storage failed: " + (e && e.name)); $("rec").disabled = true; }
+})();
+</script>
+</body>
+</html>
