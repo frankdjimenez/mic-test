@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Mic test">
-<title>Mic test</title>
+<title>Mic test 2</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; padding: calc(20px + env(safe-area-inset-top)) 16px 40px; background: #14161C; color: #F2EEE4; font: 15px/1.45 -apple-system, system-ui, sans-serif; }
@@ -14,6 +14,8 @@
   button { font: inherit; border-radius: 14px; border: 1px solid #343944; background: none; color: #F2EEE4; padding: 10px 16px; min-height: 44px; }
   #rec { display: block; width: 100%; background: #D9A653; border: none; color: #14161C; font-weight: 600; min-height: 64px; margin: 16px 0 8px; }
   label { display: flex; gap: 10px; align-items: center; min-height: 44px; }
+  audio { width: 100%; margin-top: 8px; }
+  .take { flex-wrap: wrap; }
   .take { border-top: 1px solid #262A35; padding: 12px 0; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
   .take button { border-color: #7FA695; color: #C9D8D2; }
   small { color: #8B8A82; display: block; }
@@ -21,7 +23,7 @@
 </style>
 </head>
 <body>
-<h1>Mic test</h1>
+<h1>Mic test 2</h1>
 <p id="mode"></p>
 <ol>
   <li>Add this page to your home screen and open it from there.</li>
@@ -33,6 +35,7 @@
 </ol>
 <label><input type="checkbox" id="raw" checked> Turn off voice processing (recommended for instruments)</label>
 <button id="rec">Record</button>
+<button id="tone">Play test tone</button>
 <p id="status" role="status"></p>
 <div id="takes"></div>
 <h2 style="font-size:17px;font-weight:500">Report</h2>
@@ -126,25 +129,73 @@ async function save(raw) {
     note("save failed: " + (e && e.name));
   }
   busy = false;
-  list();
+  await list();
+  const last = (await tx("readonly", (s) => s.getAll())).pop();
+  if (last) level(last.data, "new take " + clock(last.seconds));
 }
 
 const clock = (s) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
-let audio, url;
+let audio, url, watch;
 function stopPlayback() {
-  if (audio) { audio.pause(); URL.revokeObjectURL(url); audio = null; }
+  clearTimeout(watch);
+  if (audio) { audio.onended = null; audio.pause(); audio.remove(); URL.revokeObjectURL(url); audio = null; }
   document.querySelectorAll(".take button").forEach((b) => (b.textContent = "Play"));
+  $("tone").textContent = "Play test tone";
 }
-function play(take, button) {
-  const wasThis = button.textContent === "Stop";
+// Plays through a visible player, so you can see whether it is moving
+function playBlob(blob, name, button, host) {
+  const wasThis = button.textContent === "Stop", label = button.textContent;
   stopPlayback();
   if (wasThis) return;
-  url = URL.createObjectURL(new Blob([take.data], { type: take.type }));
-  audio = new Audio(url);
-  audio.onended = stopPlayback;
-  audio.play().then(() => { button.textContent = "Stop"; note("played take " + clock(take.seconds)); })
-    .catch((e) => note("playback failed: " + e.name));
+  session("playback");
+  url = URL.createObjectURL(blob);
+  const a = (audio = new Audio(url));
+  a.controls = true;
+  host.append(a);
+  a.onended = () => { note("finished " + name); stopPlayback(); };
+  a.onerror = () => note("player error on " + name + ": " + (a.error && a.error.code));
+  a.play().then(() => {
+    button.textContent = "Stop";
+    note(`started ${name}, session=${navigator.audioSession ? navigator.audioSession.type : "unsupported"}`);
+    watch = setTimeout(() => note(`${name} after 1.5s: position=${a.currentTime.toFixed(1)} paused=${a.paused} muted=${a.muted} volume=${a.volume}`), 1500);
+  }).catch((e) => note("playback failed: " + e.name));
 }
+
+// Reads the saved audio itself (nothing is played) to see whether it contains sound
+async function level(data, name) {
+  try {
+    const ctx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 1, 44100);
+    const buf = await new Promise((ok, no) => ctx.decodeAudioData(data.slice(0), ok, no));
+    let peak = 0, sum = 0, n = 0;
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      for (const v of buf.getChannelData(c)) { peak = Math.max(peak, Math.abs(v)); sum += v * v; n++; }
+    }
+    const db = (x) => (x > 0 ? (20 * Math.log10(x)).toFixed(1) : "silent");
+    note(`level of ${name}: peak=${db(peak)} average=${db(Math.sqrt(sum / n))} dB, length=${buf.duration.toFixed(1)}s`);
+  } catch (e) { note(`could not read level of ${name}: ${e && e.name}`); }
+}
+
+function play(take, button) {
+  const name = `take ${clock(take.seconds)} (processing ${take.raw ? "off" : "on"})`;
+  const starting = button.textContent === "Play";
+  playBlob(new Blob([take.data], { type: take.type }), name, button, button.parentElement);
+  if (starting) level(take.data, name);
+}
+
+// Two seconds of a plain A, made on the spot, to check playback without the microphone
+function toneBlob() {
+  const rate = 22050, n = rate * 2, v = new DataView(new ArrayBuffer(44 + n * 2));
+  const text = (at, t) => [...t].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); text(8, "WAVEfmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); text(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.sin((2 * Math.PI * 440 * i) / rate) * 12000, true);
+  return new Blob([v.buffer], { type: "audio/wav" });
+}
+$("tone").onclick = () => {
+  if (recorder && recorder.state === "recording") return;
+  playBlob(toneBlob(), "test tone", $("tone"), $("status"));
+};
 
 let takeCount = 0;
 async function list() {
